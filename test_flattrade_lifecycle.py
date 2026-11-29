@@ -15,6 +15,53 @@ class FlattradeLifecycleTests(unittest.IsolatedAsyncioTestCase):
             await stream._notify_reconciliation_after_connect()
         request.assert_awaited_once_with("POST", "/reconcile")
 
+    async def test_risk_request_supplies_origin_and_internal_token(self):
+        response = Mock()
+        response.json.return_value = {"accepted": True}
+        with patch.object(stream, "WEBSOCKET_INTERNAL_TOKEN", "test-token"), \
+             patch.object(stream, "WS_ALLOWED_ORIGIN", "https://trade.example.com"), \
+             patch.object(stream.requests, "request", return_value=response) as request:
+            await stream._risk_request("POST", "/reconcile")
+        self.assertEqual(request.call_args.kwargs["headers"], {
+            "X-Steadfast-Internal-Token": "test-token", "Origin": "https://trade.example.com",
+        })
+
+    async def test_reconnect_signal_retries_after_http_failure(self):
+        response = Mock(status_code=403)
+        request = AsyncMock(side_effect=[
+            stream.requests.exceptions.HTTPError(response=response), {"accepted": True},
+        ])
+        with patch.object(stream, "_risk_request", request), \
+             patch.object(stream.asyncio, "sleep", new=AsyncMock()) as sleep, \
+             self.assertLogs(level="WARNING") as logs:
+            await stream._retry_reconciliation_signal()
+        self.assertEqual(request.await_count, 2)
+        sleep.assert_awaited_once()
+        self.assertTrue(any("status=403" in entry for entry in logs.output))
+
+    async def test_client_subscription_and_tick_reach_broadcast_queue(self):
+        api = Mock()
+        client = object()
+        queue = asyncio.Queue()
+        with patch.object(stream, "api", api), \
+             patch.object(stream, "loop", asyncio.get_running_loop()), \
+             patch.object(stream, "quote_queue", queue), \
+             patch.object(stream, "client_subscriptions", {}), \
+             patch.object(stream, "subscribed_symbols", set()), \
+             patch.object(stream, "stream_health", {"authenticated": True}):
+            await stream.handle_websocket_message(client, json.dumps({
+                "action": "subscribe", "symbols": ["NSE|26000"],
+            }))
+            api.subscribe.assert_called_once_with(instrument=["NSE|26000"], feed_type=2)
+            self.assertEqual(stream.get_stream_health()["subscriptionCount"], 1)
+            stream.event_handler_quote_update({"t": "dk", "tk": "26000"})
+            self.assertIsNotNone(stream.get_stream_health()["lastSubscriptionAckAt"])
+            self.assertNotIn("lastTickAt", stream.get_stream_health())
+            stream.event_handler_quote_update({"t": "dk", "tk": "26000", "lp": "123.4"})
+            quote = await asyncio.wait_for(queue.get(), 1)
+            self.assertEqual(quote["lp"], "123.4")
+            self.assertIsNotNone(stream.get_stream_health()["lastTickAt"])
+
     async def test_authentication_rejection_is_not_treated_as_transport_failure(self):
         api = Mock()
         api.set_session.return_value = True
@@ -49,6 +96,8 @@ class FlattradeLifecycleTests(unittest.IsolatedAsyncioTestCase):
              patch.object(stream, "loop", None), \
              patch.object(stream, "quote_queue", asyncio.Queue()):
             stream.event_handler_quote_update({"tk": "26000", "lp": "invalid"})
+            self.assertIsNone(stream.last_tick_at)
+            stream.event_handler_quote_update({"tk": "26000", "lp": "NaN"})
             self.assertIsNone(stream.last_tick_at)
             stream.event_handler_quote_update({"tk": "26000", "lp": "123.4"})
             self.assertIsNotNone(stream.last_tick_at)

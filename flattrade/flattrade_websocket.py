@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import math
 import random
 import threading
 import time
@@ -52,6 +53,8 @@ stream_health = {
     "connectionState": "starting",
     "localListener": False,
     "lastTickAt": None,
+    "lastSubscriptionAckAt": None,
+    "subscriptionCount": 0,
     "lastError": None,
     "retryAttempt": 0,
     "updatedAt": None,
@@ -117,13 +120,19 @@ def _enqueue_quote(message):
 
 def event_handler_quote_update(message):
     global last_tick_at
+    if not isinstance(message, dict):
+        return
     symbol = message.get("tk")
     ltp = message.get("lp")
+    if message.get("t") in ("tk", "dk") and isinstance(symbol, str):
+        _health_update(lastSubscriptionAckAt=datetime.now(timezone.utc).isoformat())
     if not isinstance(symbol, str) or ltp is None:
         return
     try:
-        float(ltp)
+        price = float(ltp)
     except (TypeError, ValueError):
+        return
+    if not math.isfinite(price) or price <= 0:
         return
 
     last_tick_at = datetime.now(timezone.utc).isoformat()
@@ -309,11 +318,14 @@ def error_callback(error):
 
 
 async def _risk_request(method, path, **kwargs):
+    headers = {"X-Steadfast-Internal-Token": WEBSOCKET_INTERNAL_TOKEN}
+    if WS_ALLOWED_ORIGIN:
+        headers["Origin"] = WS_ALLOWED_ORIGIN
     response = await asyncio.to_thread(
         requests.request,
         method,
         f"{FLATTRADE_RISK_ENDPOINT}{path}",
-        headers={"X-Steadfast-Internal-Token": WEBSOCKET_INTERNAL_TOKEN},
+        headers=headers,
         timeout=10,
         **kwargs,
     )
@@ -325,8 +337,21 @@ async def _notify_reconciliation_after_connect():
     try:
         await _risk_request("POST", "/reconcile")
         logging.info("API reconciliation requested after broker reconnect")
+        return True
     except (requests.exceptions.RequestException, ValueError) as error:
-        logging.warning("API reconciliation reconnect signal failed (type=%s)", type(error).__name__)
+        status = error.response.status_code if isinstance(error, requests.exceptions.HTTPError) and error.response is not None else None
+        logging.warning(
+            "API reconciliation reconnect signal failed (path=/flattrade/risk/internal/reconcile status=%s type=%s)",
+            status, type(error).__name__,
+        )
+        return False
+
+
+async def _retry_reconciliation_signal():
+    attempt = 0
+    while not await _notify_reconciliation_after_connect():
+        attempt += 1
+        await asyncio.sleep(_retry_delay(min(attempt, 6)))
 
 
 async def _send_risk_trigger(rule, reason, ltp):
@@ -371,6 +396,7 @@ def _sync_risk_subscriptions():
         try:
             api.subscribe(instrument=[instrument], feed_type=2)
             subscribed_symbols.add(instrument)
+            _health_update(subscriptionCount=len(subscribed_symbols))
             logging.info("Risk monitor subscribed to %s", instrument)
         except Exception as error:
             logging.warning("Risk subscription failed (%s)", type(error).__name__)
@@ -459,6 +485,7 @@ async def _release_client_subscriptions(websocket):
         try:
             api.unsubscribe(instrument=[symbol], feed_type=2)
             subscribed_symbols.discard(symbol)
+            _health_update(subscriptionCount=len(subscribed_symbols))
         except Exception as error:
             logging.warning("Broker unsubscribe failed (%s)", type(error).__name__)
 
@@ -489,12 +516,15 @@ async def handle_websocket_message(websocket, message):
             if symbol not in subscribed_symbols:
                 api.subscribe(instrument=[symbol], feed_type=2)
                 subscribed_symbols.add(symbol)
+                _health_update(subscriptionCount=len(subscribed_symbols))
+                logging.info("Client market-data subscription sent for %s", symbol)
             client_symbols.add(symbol)
         elif symbol in client_symbols:
             client_symbols.remove(symbol)
             if not _other_client_subscribed(symbol, websocket):
                 api.unsubscribe(instrument=[symbol], feed_type=2)
                 subscribed_symbols.discard(symbol)
+                _health_update(subscriptionCount=len(subscribed_symbols))
 
 
 async def websocket_server(websocket):
@@ -565,6 +595,7 @@ async def _serve_authenticated_stream(port):
     connected_clients.clear()
     client_subscriptions.clear()
     subscribed_symbols.clear()
+    _health_update(subscriptionCount=0, lastSubscriptionAckAt=None)
 
     server = None
     quote_task = None
@@ -574,6 +605,7 @@ async def _serve_authenticated_stream(port):
     disconnect_task = None
     error_task = None
     server_task = None
+    reconciliation_task = None
     try:
         server = await websockets.serve(
             websocket_server,
@@ -586,6 +618,7 @@ async def _serve_authenticated_stream(port):
         health_task = asyncio.create_task(_broadcast_stream_health())
         print_task = asyncio.create_task(print_quote_data())
         risk_task = asyncio.create_task(_risk_sync_loop())
+        reconciliation_task = asyncio.create_task(_retry_reconciliation_signal())
         server_task = asyncio.create_task(server.wait_closed())
         disconnect_task = asyncio.create_task(broker_disconnected.wait())
         error_task = asyncio.create_task(broker_error_event.wait())
@@ -599,15 +632,15 @@ async def _serve_authenticated_stream(port):
             raise BrokerConnectionFailure("broker_disconnected")
         raise BrokerConnectionFailure("local_listener_stopped")
     finally:
-        _health_update(localListener=False, authenticated=False)
+        _health_update(localListener=False, authenticated=False, subscriptionCount=0)
         if server is not None:
             server.close()
             await server.wait_closed()
-        for task in (quote_task, health_task, print_task, risk_task, server_task, disconnect_task, error_task):
+        for task in (quote_task, health_task, print_task, risk_task, reconciliation_task, server_task, disconnect_task, error_task):
             if task is not None and not task.done():
                 task.cancel()
         await asyncio.gather(
-            *(task for task in (quote_task, health_task, print_task, risk_task, server_task, disconnect_task, error_task)
+            *(task for task in (quote_task, health_task, print_task, risk_task, reconciliation_task, server_task, disconnect_task, error_task)
               if task is not None),
             return_exceptions=True,
         )
@@ -648,7 +681,6 @@ async def main(port):
         try:
             logging.info("Broker session received from the API")
             await setup_api_connection(usersession, userid)
-            await _notify_reconciliation_after_connect()
             authenticated_at = time.monotonic()
             await _serve_authenticated_stream(port)
         except asyncio.CancelledError:
