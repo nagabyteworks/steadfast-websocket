@@ -6,6 +6,7 @@ from config import ENV, FLATTRADE_WS_PORT, SHOONYA_WS_PORT, WEBSOCKET_INTERNAL_T
 from flattrade.flattrade_websocket import (
     main as flattrade_main,
     initialize_api as flattrade_initialize_api,
+    request_risk_sync as flattrade_request_risk_sync,
 )
 from shoonya.shoonya_websocket import (
     main as shoonya_main,
@@ -40,6 +41,13 @@ class BrokerSelector:
                 or not hmac.compare_digest(provided_token, WEBSOCKET_INTERNAL_TOKEN)
             ):
                 writer.write(json.dumps({"status": "error", "message": "IPC authentication failed"}).encode())
+                await writer.drain()
+                return
+            if parsed_message.get("action") == "sync_risk":
+                # A user changed a stop-loss/target: reload rules and lots without waiting for the poll.
+                if self.selected_broker == "flattrade":
+                    flattrade_request_risk_sync()
+                writer.write(json.dumps({"status": "success", "message": "Risk sync requested"}).encode())
                 await writer.drain()
                 return
             broker = parsed_message.get("broker")

@@ -17,11 +17,11 @@ class StartupFailureTests(unittest.IsolatedAsyncioTestCase):
         request = AsyncMock(return_value={"handled": False})
         with patch.object(flattrade_websocket, "_risk_request", request):
             await flattrade_websocket._send_risk_trigger(
-                {"tsym": "NIFTYCE", "rev": 7}, "Stop-loss", 140
+                {"tsym": "NIFTYCE", "rev": 7}, "Stop-loss", 140, 1700000000000
             )
         request.assert_awaited_once_with(
             "POST", "/trigger",
-            json={"tsym": "NIFTYCE", "rev": 7, "reason": "Stop-loss", "ltp": 140.0}
+            json={"tsym": "NIFTYCE", "rev": 7, "reason": "Stop-loss", "ltp": 140.0, "quoteAt": 1700000000000}
         )
 
     async def test_production_session_change_replaces_the_running_stream(self):

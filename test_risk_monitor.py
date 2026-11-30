@@ -154,3 +154,59 @@ class MonitorTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TriggerRetryTests(unittest.TestCase):
+    def setUp(self):
+        self.now = 100.0
+        self.monitor = RiskMonitor(clock=lambda: self.now)
+        self.monitor.sync([rule(targetPrice=120.0)])
+
+    def trigger(self):
+        (hit,) = self.monitor.on_quote("123", 89.0)
+        return hit[0]
+
+    def test_unhandled_trigger_is_offered_again_while_the_rule_stays_armed_on_the_api(self):
+        fired = self.trigger()
+        self.assertEqual(self.monitor.on_quote("123", 88.0), [])
+        self.monitor.finish_trigger(fired)
+
+        self.now += 2
+        self.monitor.sync([rule(targetPrice=120.0)])
+        self.assertEqual(self.monitor.on_quote("123", 88.0), [])
+
+        self.now += 4
+        self.monitor.sync([rule(targetPrice=120.0)])
+        self.assertEqual(len(self.monitor.on_quote("123", 88.0)), 1)
+
+    def test_trigger_is_not_repeated_while_the_request_is_still_in_flight(self):
+        self.trigger()
+        self.now += 60
+        self.monitor.sync([rule(targetPrice=120.0)])
+        self.assertEqual(self.monitor.on_quote("123", 88.0), [])
+
+    def test_a_rule_the_api_already_exited_is_dropped(self):
+        fired = self.trigger()
+        self.monitor.finish_trigger(fired)
+        self.now += 60
+        self.monitor.sync([])
+        self.assertEqual(self.monitor.on_quote("123", 88.0), [])
+
+
+class LotRuleTests(unittest.TestCase):
+    def test_lots_sharing_an_instrument_trigger_independently(self):
+        monitor = RiskMonitor()
+        monitor.sync([
+            rule(tsym="NIFTYCE:A1:L1", slPrice=90.0, rev="90||long|75"),
+            rule(tsym="NIFTYCE:A1:L2", slPrice=80.0, rev="80||long|75"),
+        ])
+        hits = monitor.on_quote("123", 85.0)
+        self.assertEqual([(hit[0]["tsym"], hit[1]) for hit in hits], [("NIFTYCE:A1:L1", "Stop-loss")])
+        self.assertEqual([(hit[0]["tsym"], hit[1]) for hit in monitor.on_quote("123", 79.0)],
+                         [("NIFTYCE:A1:L2", "Stop-loss")])
+
+    def test_editing_a_lot_level_replaces_the_watched_level(self):
+        monitor = RiskMonitor()
+        monitor.sync([rule(tsym="L1", slPrice=90.0, rev="90||long|75")])
+        monitor.sync([rule(tsym="L1", slPrice=95.0, rev="95||long|75")])
+        self.assertEqual(len(monitor.on_quote("123", 94.0)), 1)

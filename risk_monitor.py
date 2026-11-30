@@ -5,6 +5,10 @@ tick, whether a rule's stop-loss moved or an exit must be requested.
 """
 
 import math
+import time
+
+# A trigger the API has not acted on by now is offered again if the rule is still armed there.
+TRIGGER_RETRY_SECONDS = 5
 
 
 def _sign(rule):
@@ -57,8 +61,9 @@ def evaluate(rule, ltp):
 
 
 class RiskMonitor:
-    def __init__(self):
+    def __init__(self, clock=time.monotonic):
         self.rules = {}
+        self._clock = clock
 
     @property
     def instruments(self):
@@ -67,9 +72,14 @@ class RiskMonitor:
     def sync(self, remote_rules):
         """Merges the API's rules. A rule edited by the user (new rev) replaces local state."""
         merged = {}
+        now = self._clock()
         for remote in remote_rules:
             local = self.rules.get(remote["tsym"])
             if local is not None and local["rev"] == remote["rev"]:
+                # Still armed on the API well after we reported it: the exit did not happen.
+                if (local["triggered"] and not local.get("sending") and
+                        now - local.get("triggered_at", now) >= TRIGGER_RETRY_SECONDS):
+                    local["triggered"] = False
                 merged[remote["tsym"]] = local
                 continue
             rule = dict(remote)
@@ -94,10 +104,16 @@ class RiskMonitor:
                 continue
             if reason:
                 rule["triggered"] = True
+                rule["sending"] = True
                 triggers.append((rule, reason, ltp))
             elif changed:
                 rule["dirty"] = True
         return triggers
+
+    def finish_trigger(self, rule):
+        """Called once the API has answered (or every attempt failed); starts the retry clock."""
+        rule["sending"] = False
+        rule["triggered_at"] = self._clock()
 
     def take_dirty(self):
         dirty = [rule for rule in self.rules.values() if rule["dirty"] and not rule["triggered"]]

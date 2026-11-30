@@ -39,6 +39,91 @@ class FlattradeLifecycleTests(unittest.IsolatedAsyncioTestCase):
         sleep.assert_awaited_once()
         self.assertTrue(any("status=403" in entry for entry in logs.output))
 
+    async def test_lot_stop_loss_hit_is_sent_to_the_api_immediately_with_the_quote_time(self):
+        lot_monitor = stream.RiskMonitor()
+        lot_monitor.sync([{
+            "tsym": "NIFTYCE:A1:L1", "instrument": "NFO|123", "side": "long", "entry": 100.0, "mode": "static",
+            "slPrice": 90.0, "slPoints": None, "targetPrice": None, "trailPoints": None, "rev": "90||long|75",
+        }])
+        symbol_monitor = stream.RiskMonitor()
+        request = AsyncMock(return_value={"handled": True})
+        with patch.object(stream, "lot_monitor", lot_monitor), \
+             patch.object(stream, "risk_monitor", symbol_monitor), \
+             patch.object(stream, "_risk_request", request), \
+             patch.object(stream.time, "time", return_value=1700000000.5):
+            stream._process_risk_quote({"tk": "123", "lp": "89.5"})
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+
+        request.assert_awaited_once_with("POST", "/lots/trigger", json={
+            "lotId": "NIFTYCE:A1:L1", "rev": "90||long|75", "reason": "Stop-loss",
+            "ltp": 89.5, "quoteAt": 1700000000500,
+        })
+
+    async def test_user_change_wakes_the_sync_loop_before_its_poll_interval(self):
+        lot_request = AsyncMock(return_value={"lots": []})
+        rule_request = AsyncMock(return_value={"rules": []})
+
+        async def fake_request(method, path, **kwargs):
+            return await (lot_request if path == "/lots" else rule_request)(method, path, **kwargs)
+
+        with patch.object(stream, "_risk_request", side_effect=fake_request), \
+             patch.object(stream, "RISK_SYNC_INTERVAL_SECONDS", 3600), \
+             patch.object(stream, "stream_health", {"authenticated": False}):
+            task = asyncio.create_task(stream._risk_sync_loop())
+            await asyncio.sleep(0.05)
+            self.assertEqual(lot_request.await_count, 1)
+            stream.request_risk_sync()
+            await asyncio.sleep(0.05)
+            self.assertEqual(lot_request.await_count, 2)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def test_failing_rule_sync_does_not_stop_lot_sync(self):
+        async def fake_request(method, path, **kwargs):
+            if path == "/lots":
+                return {"lots": [{
+                    "tsym": "L1", "instrument": "NFO|123", "side": "long", "entry": 100.0, "mode": "static",
+                    "slPrice": 90.0, "slPoints": None, "targetPrice": None, "trailPoints": None, "rev": "r",
+                }]}
+            raise ValueError("rules unavailable")
+
+        lot_monitor = stream.RiskMonitor()
+        with patch.object(stream, "_risk_request", side_effect=fake_request), \
+             patch.object(stream, "lot_monitor", lot_monitor), \
+             patch.object(stream, "risk_monitor", stream.RiskMonitor()), \
+             patch.object(stream, "RISK_SYNC_INTERVAL_SECONDS", 3600), \
+             patch.object(stream, "stream_health", {"authenticated": False}), \
+             self.assertLogs(level="WARNING"):
+            task = asyncio.create_task(stream._risk_sync_loop())
+            await asyncio.sleep(0.05)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self.assertIn("L1", lot_monitor.rules)
+
+    async def test_ipc_sync_risk_request_reloads_rules_for_flattrade_only(self):
+        selector = main.BrokerSelector()
+        selector.selected_broker = "flattrade"
+
+        async def send(message):
+            reader = asyncio.StreamReader()
+            reader.feed_data(json.dumps(message).encode() + b"\n")
+            reader.feed_eof()
+            writer = Mock()
+            writer.drain = AsyncMock()
+            writer.wait_closed = AsyncMock()
+            await selector.handle_client(reader, writer)
+            return json.loads(writer.write.call_args.args[0])
+
+        with patch.object(main, "ENV", "development"), \
+             patch.object(main, "WEBSOCKET_INTERNAL_TOKEN", ""), \
+             patch.object(main, "flattrade_request_risk_sync") as request_sync:
+            self.assertEqual((await send({"action": "sync_risk"}))["status"], "success")
+            request_sync.assert_called_once_with()
+            selector.selected_broker = "shoonya"
+            await send({"action": "sync_risk"})
+            request_sync.assert_called_once_with()
+
     async def test_client_subscription_and_tick_reach_broadcast_queue(self):
         api = Mock()
         client = object()

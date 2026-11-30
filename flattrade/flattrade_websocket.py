@@ -46,7 +46,10 @@ connected_clients = set()
 client_subscriptions = {}
 subscribed_symbols = set()
 risk_monitor = RiskMonitor()
+# Per-lot stop-loss/target rules, shaped like symbol rules and keyed by lot id.
+lot_monitor = RiskMonitor()
 risk_instruments = set()
+risk_sync_requested = None
 last_tick_at = None
 stream_health = {
     "authenticated": False,
@@ -354,18 +357,41 @@ async def _retry_reconciliation_signal():
         await asyncio.sleep(_retry_delay(min(attempt, 6)))
 
 
-async def _send_risk_trigger(rule, reason, ltp):
-    payload = {"tsym": rule["tsym"], "rev": rule["rev"], "reason": reason, "ltp": float(ltp)}
-    for attempt in range(RISK_TRIGGER_ATTEMPTS):
-        try:
-            result = await _risk_request("POST", "/trigger", json=payload)
-            logging.info("Risk trigger for %s handled=%s status=%s", rule["tsym"], result.get("handled"), result.get("status"))
-            return
-        except (requests.exceptions.RequestException, ValueError) as error:
-            logging.warning("Risk trigger for %s failed (type=%s)", rule["tsym"], type(error).__name__)
-            await asyncio.sleep(1)
-    # Nothing reached the API, so allow the next tick to request the exit again.
-    rule["triggered"] = False
+def request_risk_sync():
+    """Reloads rules and lots now; the API calls this whenever a user changes them."""
+    # Before the loop starts its first sync already reads the latest state.
+    if risk_sync_requested is not None:
+        risk_sync_requested.set()
+
+
+async def _post_trigger(path, payload, label, rule, monitor):
+    try:
+        for attempt in range(RISK_TRIGGER_ATTEMPTS):
+            try:
+                result = await _risk_request("POST", path, json=payload)
+                logging.info("Risk trigger for %s handled=%s status=%s", label, result.get("handled"), result.get("status"))
+                return
+            except (requests.exceptions.RequestException, ValueError) as error:
+                logging.warning("Risk trigger for %s failed (type=%s)", label, type(error).__name__)
+                await asyncio.sleep(1)
+        # Nothing reached the API, so allow the next tick to request the exit again.
+        rule["triggered"] = False
+    finally:
+        monitor.finish_trigger(rule)
+
+
+async def _send_risk_trigger(rule, reason, ltp, quote_at):
+    payload = {
+        "tsym": rule["tsym"], "rev": rule["rev"], "reason": reason, "ltp": float(ltp), "quoteAt": quote_at,
+    }
+    await _post_trigger("/trigger", payload, rule["tsym"], rule, risk_monitor)
+
+
+async def _send_lot_trigger(rule, reason, ltp, quote_at):
+    payload = {
+        "lotId": rule["tsym"], "rev": rule["rev"], "reason": reason, "ltp": float(ltp), "quoteAt": quote_at,
+    }
+    await _post_trigger("/lots/trigger", payload, f"lot {rule['tsym']}", rule, lot_monitor)
 
 
 def _process_risk_quote(quote):
@@ -376,18 +402,21 @@ def _process_risk_quote(quote):
         return
     if not isinstance(token, str):
         return
-    for rule, reason, price in risk_monitor.on_quote(token, ltp):
-        logging.info("Risk rule hit for %s: %s at %s", rule["tsym"], reason, price)
-        asyncio.get_running_loop().create_task(_send_risk_trigger(rule, reason, price))
-    for rule in risk_monitor.rules.values():
-        if rule.get("monitor_error") and not rule.get("monitor_error_logged"):
-            logging.error("Risk monitor cannot advance %s: %s", rule["tsym"], rule["monitor_error"])
-            rule["monitor_error_logged"] = True
+    # Stamped on receipt so the API can refuse a price that arrives late.
+    quote_at = int(time.time() * 1000)
+    for monitor, send in ((risk_monitor, _send_risk_trigger), (lot_monitor, _send_lot_trigger)):
+        for rule, reason, price in monitor.on_quote(token, ltp):
+            logging.info("Risk rule hit for %s: %s at %s", rule["tsym"], reason, price)
+            asyncio.get_running_loop().create_task(send(rule, reason, price, quote_at))
+        for rule in monitor.rules.values():
+            if rule.get("monitor_error") and not rule.get("monitor_error_logged"):
+                logging.error("Risk monitor cannot advance %s: %s", rule["tsym"], rule["monitor_error"])
+                rule["monitor_error_logged"] = True
 
 
 def _sync_risk_subscriptions():
     risk_instruments.clear()
-    risk_instruments.update(risk_monitor.instruments)
+    risk_instruments.update(risk_monitor.instruments | lot_monitor.instruments)
     if not stream_health["authenticated"]:
         if risk_instruments:
             logging.warning("Risk rules are waiting for the broker stream (instruments=%s)", sorted(risk_instruments))
@@ -402,37 +431,60 @@ def _sync_risk_subscriptions():
             logging.warning("Risk subscription failed (%s)", type(error).__name__)
 
 
+async def _sync_symbol_rules():
+    for rule in risk_monitor.take_dirty():
+        result = await _risk_request("POST", "/progress", json={
+            "tsym": rule["tsym"],
+            "rev": rule["rev"],
+            "slPrice": rule["slPrice"],
+            "targetPrice": rule.get("targetPrice"),
+        })
+        logging.info(
+            "Risk progress pushed for %s: sl=%s target=%s applied=%s",
+            rule["tsym"], rule["slPrice"], rule.get("targetPrice"), result.get("applied"),
+        )
+    data = await _risk_request("GET", "/rules")
+    risk_monitor.sync(data.get("rules", []))
+
+
+async def _sync_lot_rules():
+    data = await _risk_request("GET", "/lots")
+    lot_monitor.sync(data.get("lots", []))
+
+
 async def _risk_sync_loop():
+    global risk_sync_requested
+    risk_sync_requested = asyncio.Event()
     last_summary = None
     while True:
+        # One bad response must never stop the loop that guards open positions, and a failing
+        # rules call must not stop lots from syncing (or the reverse).
+        for name, sync in (("rule", _sync_symbol_rules), ("lot", _sync_lot_rules)):
+            try:
+                await sync()
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                logging.warning("Risk %s sync failed (type=%s)", name, type(error).__name__)
         try:
-            for rule in risk_monitor.take_dirty():
-                result = await _risk_request("POST", "/progress", json={
-                    "tsym": rule["tsym"],
-                    "rev": rule["rev"],
-                    "slPrice": rule["slPrice"],
-                    "targetPrice": rule.get("targetPrice"),
-                })
-                logging.info(
-                    "Risk progress pushed for %s: sl=%s target=%s applied=%s",
-                    rule["tsym"], rule["slPrice"], rule.get("targetPrice"), result.get("applied"),
-                )
-            data = await _risk_request("GET", "/rules")
-            risk_monitor.sync(data.get("rules", []))
             _sync_risk_subscriptions()
             summary = sorted(
                 (rule["tsym"], rule["mode"], rule["slPrice"], rule.get("targetPrice"))
-                for rule in risk_monitor.rules.values()
+                for monitor in (risk_monitor, lot_monitor) for rule in monitor.rules.values()
             )
             if summary != last_summary:
-                logging.info("Watching %d risk rule(s): %s", len(summary), summary)
+                logging.info("Watching %d risk rule(s) and lot(s): %s", len(summary), summary)
                 last_summary = summary
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            # One bad response must never stop the loop that guards open positions.
-            logging.warning("Risk rule sync failed (type=%s)", type(error).__name__)
-        await asyncio.sleep(RISK_SYNC_INTERVAL_SECONDS)
+            logging.warning("Risk subscription sync failed (type=%s)", type(error).__name__)
+        # Wakes early when the API reports a user change; otherwise polls as a safety net.
+        try:
+            await asyncio.wait_for(risk_sync_requested.wait(), timeout=RISK_SYNC_INTERVAL_SECONDS)
+        except asyncio.TimeoutError:
+            pass
+        risk_sync_requested.clear()
 
 
 async def _broadcast_quote_updates():
