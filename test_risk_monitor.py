@@ -121,6 +121,13 @@ class EvaluateTests(unittest.TestCase):
 
 
 class MonitorTests(unittest.TestCase):
+    def test_broker_milestone_requires_the_exchange_as_well_as_the_token(self):
+        monitor = RiskMonitor()
+        monitor.sync([rule(tsym=name, instrument=f"{name}|123", requireExchange=True,
+                           slPrice=None, targetPrice=120) for name in ("NFO", "BFO")])
+        self.assertEqual(monitor.on_quote("123", 120), [])
+        self.assertEqual([r["tsym"] for r, _, _ in monitor.on_quote("123", 120, "BFO")], ["BFO"])
+
     def test_rule_triggers_once_and_keeps_local_progress_for_same_rev(self):
         monitor = RiskMonitor()
         monitor.sync([rule(mode="target_trail", targetPrice=120.0, trailPoints=5.0)])

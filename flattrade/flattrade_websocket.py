@@ -384,6 +384,8 @@ async def _send_risk_trigger(rule, reason, ltp, quote_at):
     payload = {
         "tsym": rule["tsym"], "rev": rule["rev"], "reason": reason, "ltp": float(ltp), "quoteAt": quote_at,
     }
+    if rule.get("requireExchange"):
+        payload["instrument"] = rule["instrument"]
     await _post_trigger("/trigger", payload, rule["tsym"], rule, risk_monitor)
 
 
@@ -405,7 +407,7 @@ def _process_risk_quote(quote):
     # Stamped on receipt so the API can refuse a price that arrives late.
     quote_at = int(time.time() * 1000)
     for monitor, send in ((risk_monitor, _send_risk_trigger), (lot_monitor, _send_lot_trigger)):
-        for rule, reason, price in monitor.on_quote(token, ltp):
+        for rule, reason, price in monitor.on_quote(token, ltp, quote.get("e")):
             logging.info("Risk rule hit for %s: %s at %s", rule["tsym"], reason, price)
             asyncio.get_running_loop().create_task(send(rule, reason, price, quote_at))
         for rule in monitor.rules.values():

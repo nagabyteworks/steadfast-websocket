@@ -89,12 +89,15 @@ class RiskMonitor:
             merged[remote["tsym"]] = rule
         self.rules = merged
 
-    def on_quote(self, token, ltp):
+    def on_quote(self, token, ltp, exchange=None):
         """Returns triggers as (rule, reason, ltp); a rule triggers at most once."""
         triggers = []
         for rule in self.rules.values():
             if rule["token"] != token or rule["triggered"]:
                 continue
+            if exchange is not None or rule.get("requireExchange"):
+                if rule["instrument"] != f"{exchange}|{token}":
+                    continue
             try:
                 changed, reason = evaluate(rule, ltp)
             except ValueError as error:
