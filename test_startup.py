@@ -213,5 +213,115 @@ class StartupFailureTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(get.call_args.kwargs["timeout"], 5)
 
 
+class ShoonyaLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.module_globals = {
+            name: (hasattr(shoonya_websocket, name), getattr(shoonya_websocket, name, None))
+            for name in ("api", "loop", "usersession", "userid")
+        }
+        shoonya_websocket.quote_data.clear()
+        while not shoonya_websocket.quote_queue.empty():
+            shoonya_websocket.quote_queue.get_nowait()
+
+    async def asyncTearDown(self):
+        for name, (existed, value) in self.module_globals.items():
+            if existed:
+                setattr(shoonya_websocket, name, value)
+            elif hasattr(shoonya_websocket, name):
+                delattr(shoonya_websocket, name)
+        shoonya_websocket.quote_data.clear()
+        while not shoonya_websocket.quote_queue.empty():
+            shoonya_websocket.quote_queue.get_nowait()
+
+    async def test_invalid_or_unavailable_credentials_return_empty_session(self):
+        response = Mock()
+        response.json.return_value = {"usersession": "session-only"}
+        with patch.object(shoonya_websocket.requests, "get", return_value=response):
+            self.assertEqual(
+                await shoonya_websocket.get_credentials_and_security_ids(),
+                (None, None),
+            )
+
+        with patch.object(
+            shoonya_websocket.requests,
+            "get",
+            side_effect=shoonya_websocket.requests.exceptions.ConnectionError("offline"),
+        ):
+            self.assertEqual(
+                await shoonya_websocket.get_credentials_and_security_ids(),
+                (None, None),
+            )
+
+    async def test_quote_callback_stores_the_tick_and_schedules_queue_delivery(self):
+        loop = Mock()
+        tick = {"tk": "NSE|26000", "lp": "25100.5"}
+        with patch.object(shoonya_websocket, "loop", loop, create=True):
+            shoonya_websocket.event_handler_quote_update(tick)
+
+        self.assertEqual(shoonya_websocket.quote_data["NSE|26000"], "25100.5")
+        loop.call_soon_threadsafe.assert_called_once_with(
+            shoonya_websocket.quote_queue.put_nowait,
+            tick,
+        )
+
+    async def test_subscription_messages_send_queued_ticks_and_support_unsubscribe(self):
+        websocket = Mock()
+        websocket.send = AsyncMock()
+        api = Mock()
+        queued_tick = {"tk": "NSE|26000", "lp": "25100.5"}
+        shoonya_websocket.quote_queue.put_nowait(queued_tick)
+        with patch.object(shoonya_websocket, "api", api, create=True), \
+             patch.object(shoonya_websocket.asyncio, "sleep", new=AsyncMock()):
+            await shoonya_websocket.handle_websocket_message(
+                websocket,
+                '{"action":"subscribe","symbols":["NSE|26000"]}',
+            )
+            await shoonya_websocket.handle_websocket_message(
+                websocket,
+                '{"action":"unsubscribe","symbols":["NSE|26000"]}',
+            )
+
+        api.subscribe.assert_called_once_with(instrument=["NSE|26000"], feed_type=2)
+        api.unsubscribe.assert_called_once_with(instrument=["NSE|26000"], feed_type=2)
+        websocket.send.assert_awaited_once_with('{"tk": "NSE|26000", "lp": "25100.5"}')
+
+    async def test_credentials_update_is_retained_and_connection_cleanup_closes_sdk(self):
+        api = Mock()
+        server = Mock()
+        server.wait_closed = AsyncMock()
+        with patch.object(shoonya_websocket, "api", api, create=True), \
+             patch.object(shoonya_websocket, "wait_for_data", new=AsyncMock(
+                 return_value=("fake-session", "fake-user")
+             )), \
+             patch.object(shoonya_websocket, "setup_api_connection", new=AsyncMock()), \
+             patch.object(shoonya_websocket.websockets, "serve", new=AsyncMock(
+                 return_value=server
+             )), \
+             patch.object(shoonya_websocket.asyncio, "to_thread", new=AsyncMock()) as to_thread:
+            await shoonya_websocket.handle_websocket_message(
+                Mock(),
+                '{"usersession":"rotated-session","userid":"fake-user"}',
+            )
+            await shoonya_websocket.main(8765)
+
+        self.assertEqual(shoonya_websocket.usersession, "rotated-session")
+        self.assertEqual(shoonya_websocket.userid, "fake-user")
+        server.close.assert_called_once()
+        to_thread.assert_awaited_once_with(api.close_websocket)
+
+    async def test_api_initialization_retries_without_unsupported_eodhost(self):
+        api = Mock()
+        with patch.object(
+            shoonya_websocket,
+            "NorenApi",
+            side_effect=[TypeError("unsupported argument"), api],
+        ) as sdk:
+            shoonya_websocket.initialize_api()
+
+        self.assertIs(shoonya_websocket.api, api)
+        self.assertEqual(sdk.call_count, 2)
+        self.assertNotIn("eodhost", sdk.call_args.kwargs)
+
+
 if __name__ == "__main__":
     unittest.main()
