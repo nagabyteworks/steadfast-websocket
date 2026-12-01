@@ -79,6 +79,100 @@ class FlattradeLifecycleTests(unittest.IsolatedAsyncioTestCase):
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
+    async def test_trailing_crossing_persists_runtime_stop_before_requesting_exit(self):
+        monitor = stream.RiskMonitor()
+        monitor.sync([{
+            "tsym": "NIFTYCE", "instrument": "NFO|123", "side": "long", "entry": 100.0,
+            "mode": "trailing_sl", "slPrice": 90.0, "slPoints": 10.0,
+            "targetPrice": None, "trailPoints": None, "rev": 3,
+        }])
+        request = AsyncMock(side_effect=[{"applied": True}, {"handled": True}])
+        with patch.object(stream, "risk_monitor", monitor), \
+             patch.object(stream, "lot_monitor", stream.RiskMonitor()), \
+             patch.object(stream, "_risk_request", request), \
+             patch.object(stream.time, "time", return_value=1700000000.5):
+            stream._process_risk_quote({"tk": "123", "lp": "120"})
+            stream._process_risk_quote({"tk": "123", "lp": "109"})
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+
+        self.assertEqual(request.await_count, 2)
+        self.assertEqual(request.await_args_list[0].args, ("POST", "/progress"))
+        self.assertEqual(request.await_args_list[0].kwargs["json"]["slPrice"], 110.0)
+        self.assertEqual(request.await_args_list[1].args, ("POST", "/trigger"))
+        self.assertEqual(request.await_args_list[1].kwargs["json"], {
+            "tsym": "NIFTYCE", "rev": 3, "reason": "Stop-loss", "ltp": 109.0, "quoteAt": 1700000000500,
+        })
+
+    async def test_failed_progress_remains_dirty_for_the_next_sync(self):
+        monitor = stream.RiskMonitor()
+        monitor.sync([{
+            "tsym": symbol, "instrument": "NFO|123", "side": "long", "entry": 100.0,
+            "mode": "trailing_sl", "slPrice": 90.0, "slPoints": 10.0,
+            "targetPrice": None, "trailPoints": None, "rev": 3,
+        } for symbol in ("NIFTYCE", "NIFTYPE")])
+        monitor.on_quote("123", 120.0)
+        with patch.object(stream, "risk_monitor", monitor), \
+             patch.object(stream, "_risk_request", AsyncMock(side_effect=ValueError("Invalid response"))):
+            with self.assertRaises(ValueError):
+                await stream._sync_symbol_rules()
+        self.assertTrue(monitor.rules["NIFTYCE"]["dirty"])
+        self.assertTrue(monitor.rules["NIFTYPE"]["dirty"])
+
+    async def test_unconfirmed_trailing_progress_never_sends_an_exit_with_an_old_stop(self):
+        for outcome in [{"applied": False}, ValueError("Invalid response")]:
+            with self.subTest(outcome=type(outcome).__name__):
+                monitor = stream.RiskMonitor()
+                monitor.sync([{
+                    "tsym": "NIFTYCE", "instrument": "NFO|123", "side": "long", "entry": 100.0,
+                    "mode": "trailing_sl", "slPrice": 90.0, "slPoints": 10.0,
+                    "targetPrice": None, "trailPoints": None, "rev": 3,
+                }])
+                rule, reason, ltp = monitor.on_quote("123", 89.0)[0]
+                request = AsyncMock(side_effect=[outcome])
+                with patch.object(stream, "risk_monitor", monitor), \
+                     patch.object(stream, "_risk_request", request), \
+                     patch.object(stream, "request_risk_sync") as sync, \
+                     self.assertLogs(level="WARNING"):
+                    await stream._send_risk_trigger(rule, reason, ltp, 1700000000500)
+                self.assertEqual(request.await_count, 1)
+                self.assertEqual(request.await_args.args, ("POST", "/progress"))
+                self.assertFalse(rule["sending"])
+                if isinstance(outcome, dict):
+                    sync.assert_called_once_with()
+                else:
+                    self.assertFalse(rule["triggered"])
+
+    async def test_tick_crossing_requests_symbol_exit_even_without_browser_clients(self):
+        monitor = stream.RiskMonitor()
+        monitor.sync([{
+            "tsym": "NIFTYCE", "instrument": "NFO|123", "side": "short", "entry": 100.0,
+            "mode": "static", "slPrice": 110.0, "slPoints": None,
+            "targetPrice": 80.0, "trailPoints": None, "rev": 3,
+        }])
+        received = asyncio.Event()
+
+        async def receive(method, path, **kwargs):
+            received.set()
+            return {"handled": True}
+
+        request = AsyncMock(side_effect=receive)
+        queue = asyncio.Queue()
+        with patch.object(stream, "risk_monitor", monitor), \
+             patch.object(stream, "lot_monitor", stream.RiskMonitor()), \
+             patch.object(stream, "connected_clients", set()), \
+             patch.object(stream, "quote_queue", queue), \
+             patch.object(stream, "_risk_request", request):
+            task = asyncio.create_task(stream._broadcast_quote_updates())
+            try:
+                queue.put_nowait({"tk": "123", "lp": "79"})
+                await asyncio.wait_for(received.wait(), timeout=1)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(request.await_args.args, ("POST", "/trigger"))
+        self.assertEqual(request.await_args.kwargs["json"]["reason"], "Target")
+
     async def test_failing_rule_sync_does_not_stop_lot_sync(self):
         async def fake_request(method, path, **kwargs):
             if path == "/lots":
@@ -211,23 +305,65 @@ class FlattradeLifecycleTests(unittest.IsolatedAsyncioTestCase):
     async def test_broadcast_sends_each_quote_to_every_connected_client(self):
         queue = asyncio.Queue()
         first_client = Mock()
-        first_client.send = AsyncMock()
+        received = [asyncio.Event(), asyncio.Event()]
+
+        async def first_send(payload):
+            if json.loads(payload).get("tk"):
+                received[0].set()
+
+        async def second_send(payload):
+            if json.loads(payload).get("tk"):
+                received[1].set()
+
+        first_client.send = AsyncMock(side_effect=first_send)
         second_client = Mock()
-        second_client.send = AsyncMock()
+        second_client.send = AsyncMock(side_effect=second_send)
         task = None
         with patch.object(stream, "quote_queue", queue), \
              patch.object(stream, "connected_clients", {first_client, second_client}):
             task = asyncio.create_task(stream._broadcast_quote_updates())
             queue.put_nowait({"tk": "26000", "lp": "123.4"})
             await asyncio.wait_for(
-                asyncio.gather(first_client.send.awaited.wait(), second_client.send.awaited.wait()),
+                asyncio.gather(*(event.wait() for event in received)),
                 timeout=1,
             )
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
-        first_client.send.assert_awaited_once_with('{"tk": "26000", "lp": "123.4"}')
-        second_client.send.assert_awaited_once_with('{"tk": "26000", "lp": "123.4"}')
+        first_client.send.assert_any_await('{"tk": "26000", "lp": "123.4"}')
+        second_client.send.assert_any_await('{"tk": "26000", "lp": "123.4"}')
+
+    async def test_trailing_tick_broadcasts_the_runtime_level_without_waiting_for_api_polling(self):
+        monitor = stream.RiskMonitor()
+        monitor.sync([{
+            "tsym": "NIFTYCE", "instrument": "NFO|123", "side": "long", "entry": 100.0,
+            "mode": "trailing_sl", "slPrice": 90.0, "slPoints": 10.0,
+            "targetPrice": None, "trailPoints": None, "rev": 3,
+        }])
+        received = asyncio.Event()
+
+        async def receive(payload):
+            if json.loads(payload).get("type") == "risk_progress":
+                received.set()
+
+        client = Mock()
+        client.send = AsyncMock(side_effect=receive)
+        queue = asyncio.Queue()
+        with patch.object(stream, "risk_monitor", monitor), \
+             patch.object(stream, "lot_monitor", stream.RiskMonitor()), \
+             patch.object(stream, "connected_clients", {client}), \
+             patch.object(stream, "quote_queue", queue):
+            task = asyncio.create_task(stream._broadcast_quote_updates())
+            try:
+                queue.put_nowait({"tk": "123", "lp": "120"})
+                await asyncio.wait_for(received.wait(), timeout=1)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        progress = json.loads(client.send.await_args_list[0].args[0])
+        self.assertEqual(progress, {
+            "type": "risk_progress", "rules": [{"tsym": "NIFTYCE", "rev": 3, "slPrice": 110.0}],
+        })
 
     async def test_shared_symbol_is_unsubscribed_only_after_last_client_leaves(self):
         first_client = object()

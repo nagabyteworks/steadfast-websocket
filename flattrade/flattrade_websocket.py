@@ -381,6 +381,19 @@ async def _post_trigger(path, payload, label, rule, monitor):
 
 
 async def _send_risk_trigger(rule, reason, ltp, quote_at):
+    if rule.get("mode") == "trailing_sl":
+        try:
+            result = await _push_risk_progress(rule)
+            if not result.get("applied"):
+                logging.warning("Trailing progress rejected before exit for %s; requesting rule sync", rule["tsym"])
+                request_risk_sync()
+                risk_monitor.finish_trigger(rule)
+                return
+        except (requests.exceptions.RequestException, ValueError) as error:
+            logging.warning("Trailing progress before exit failed (type=%s)", type(error).__name__)
+            rule["triggered"] = False
+            risk_monitor.finish_trigger(rule)
+            return
     payload = {
         "tsym": rule["tsym"], "rev": rule["rev"], "reason": reason, "ltp": float(ltp), "quoteAt": quote_at,
     }
@@ -433,20 +446,51 @@ def _sync_risk_subscriptions():
             logging.warning("Risk subscription failed (%s)", type(error).__name__)
 
 
-async def _sync_symbol_rules():
-    for rule in risk_monitor.take_dirty():
-        result = await _risk_request("POST", "/progress", json={
+async def _push_risk_progress(rule):
+    async with rule.setdefault("progress_lock", asyncio.Lock()):
+        return await _risk_request("POST", "/progress", json={
             "tsym": rule["tsym"],
             "rev": rule["rev"],
             "slPrice": rule["slPrice"],
             "targetPrice": rule.get("targetPrice"),
         })
+
+
+def _risk_progress_message():
+    return {"type": "risk_progress", "rules": [
+        {"tsym": rule["tsym"], "rev": rule["rev"], "slPrice": rule["slPrice"]}
+        for rule in risk_monitor.rules.values()
+        if rule["mode"] == "trailing_sl" and rule["slPrice"] is not None
+    ]}
+
+
+async def _broadcast_message(payload):
+    clients = tuple(connected_clients)
+    results = await asyncio.gather(
+        *(client.send(payload) for client in clients),
+        return_exceptions=True,
+    )
+    for client, result in zip(clients, results):
+        if isinstance(result, Exception):
+            connected_clients.discard(client)
+
+
+async def _sync_symbol_rules():
+    dirty = risk_monitor.take_dirty()
+    for index, rule in enumerate(dirty):
+        try:
+            result = await _push_risk_progress(rule)
+        except (requests.exceptions.RequestException, ValueError):
+            for pending in dirty[index:]:
+                pending["dirty"] = True
+            raise
         logging.info(
             "Risk progress pushed for %s: sl=%s target=%s applied=%s",
             rule["tsym"], rule["slPrice"], rule.get("targetPrice"), result.get("applied"),
         )
     data = await _risk_request("GET", "/rules")
     risk_monitor.sync(data.get("rules", []))
+    await _broadcast_message(json.dumps(_risk_progress_message()))
 
 
 async def _sync_lot_rules():
@@ -490,20 +534,15 @@ async def _risk_sync_loop():
 
 
 async def _broadcast_quote_updates():
+    last_progress = None
     while True:
         quote = await quote_queue.get()
         _process_risk_quote(quote)
-        clients = tuple(connected_clients)
-        if not clients:
-            continue
-        payload = json.dumps(quote)
-        results = await asyncio.gather(
-            *(client.send(payload) for client in clients),
-            return_exceptions=True,
-        )
-        for client, result in zip(clients, results):
-            if isinstance(result, Exception):
-                connected_clients.discard(client)
+        progress = json.dumps(_risk_progress_message())
+        if progress != last_progress:
+            await _broadcast_message(progress)
+            last_progress = progress
+        await _broadcast_message(json.dumps(quote))
 
 
 async def _broadcast_stream_health():
@@ -586,6 +625,7 @@ async def websocket_server(websocket):
     client_subscriptions[websocket] = set()
     try:
         await websocket.send(json.dumps({"type": "stream_health", "status": get_stream_health()}))
+        await websocket.send(json.dumps(_risk_progress_message()))
         async for message in websocket:
             await handle_websocket_message(websocket, message)
     except websockets.exceptions.ConnectionClosed:
