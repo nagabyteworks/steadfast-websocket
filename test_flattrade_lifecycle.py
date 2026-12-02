@@ -241,6 +241,76 @@ class FlattradeLifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(quote["lp"], "123.4")
             self.assertIsNotNone(stream.get_stream_health()["lastTickAt"])
 
+    async def test_late_subscriber_receives_cached_exchange_quote_without_a_new_tick(self):
+        client = AsyncMock()
+        api = Mock()
+        with patch.object(stream, "api", api), \
+             patch.object(stream, "loop", asyncio.get_running_loop()), \
+             patch.object(stream, "quote_queue", asyncio.Queue()), \
+             patch.object(stream, "quote_snapshots", {}, create=True), \
+             patch.object(stream, "client_subscriptions", {}), \
+             patch.object(stream, "subscribed_symbols", {"BSE|1"}), \
+             patch.object(stream, "stream_health", {"authenticated": True}):
+            stream.event_handler_quote_update({"t": "dk", "e": "BSE", "tk": "1", "lp": "83630", "c": "84400"})
+            await asyncio.sleep(0)
+            await stream.handle_websocket_message(client, json.dumps({
+                "action": "subscribe", "symbols": ["BSE|1"],
+            }))
+            client.send.assert_awaited_once()
+            quote = json.loads(client.send.call_args.args[0])
+            self.assertEqual(quote["lp"], "83630")
+            self.assertEqual(quote["c"], "84400")
+            self.assertIsInstance(quote["quoteAt"], int)
+            tick_at = quote["quoteAt"]
+            await stream.handle_websocket_message(client, json.dumps({
+                "action": "subscribe", "symbols": ["BSE|1"],
+            }))
+            self.assertEqual(json.loads(client.send.call_args.args[0])["quoteAt"], tick_at)
+            api.subscribe.assert_not_called()
+
+    async def test_initial_broker_quote_seeds_spot_without_claiming_a_live_tick(self):
+        client = AsyncMock()
+        api = Mock()
+        api.get_quotes.return_value = {"stat": "Ok", "lp": "83630", "c": "84400"}
+        with patch.object(stream, "api", api), \
+             patch.object(stream, "quote_snapshots", {}), \
+             patch.object(stream, "client_subscriptions", {}), \
+             patch.object(stream, "subscribed_symbols", set()), \
+             patch.object(stream, "stream_health", {"authenticated": True}):
+            await stream.handle_websocket_message(client, json.dumps({
+                "action": "subscribe", "symbols": ["BSE|1"],
+            }))
+            api.get_quotes.assert_called_once_with(exchange="BSE", token="1")
+            quote = json.loads(client.send.call_args.args[0])
+            self.assertEqual(quote["lp"], "83630")
+            self.assertEqual(quote["quoteAt"], 0)
+            self.assertNotIn("lastTickAt", stream.get_stream_health())
+
+    async def test_slow_initial_quotes_do_not_delay_live_subscriptions(self):
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def initial_quote(_symbol):
+            started.set()
+            await release.wait()
+            return None
+
+        with patch.object(stream, "api", Mock()), \
+             patch.object(stream, "_initial_quote", initial_quote), \
+             patch.object(stream, "quote_snapshots", {}), \
+             patch.object(stream, "client_subscriptions", {}), \
+             patch.object(stream, "subscribed_symbols", set()), \
+             patch.object(stream, "stream_health", {"authenticated": True}):
+            request = asyncio.create_task(stream.handle_websocket_message(AsyncMock(), json.dumps({
+                "action": "subscribe", "symbols": ["BSE|1", "BFO|101"],
+            })))
+            await started.wait()
+            try:
+                self.assertEqual(stream.subscribed_symbols, {"BSE|1", "BFO|101"})
+            finally:
+                release.set()
+                await request
+
     async def test_authentication_rejection_is_not_treated_as_transport_failure(self):
         api = Mock()
         api.set_session.return_value = True

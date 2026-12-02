@@ -41,6 +41,7 @@ broker_error_event = None
 broker_error_category = None
 quote_queue = None
 quote_data = {}
+quote_snapshots = {}
 quote_data_lock = threading.Lock()
 connected_clients = set()
 client_subscriptions = {}
@@ -139,11 +140,19 @@ def event_handler_quote_update(message):
         return
 
     last_tick_at = datetime.now(timezone.utc).isoformat()
+    quote_at = int(time.time() * 1000)
     with quote_data_lock:
         quote_data[symbol] = ltp
+        exchange = message.get("e")
+        if isinstance(exchange, str):
+            key = f"{exchange}|{symbol}"
+            snapshot = {**quote_snapshots.get(key, {}), **message, "quoteAt": quote_at}
+            quote_snapshots[key] = snapshot
+        else:
+            snapshot = {**message, "quoteAt": quote_at}
     _health_update(lastTickAt=last_tick_at, lastError=None)
     if loop is not None and not loop.is_closed() and quote_queue is not None:
-        loop.call_soon_threadsafe(_enqueue_quote, message)
+        loop.call_soon_threadsafe(_enqueue_quote, snapshot)
 
 
 async def print_quote_data():
@@ -568,6 +577,26 @@ def _other_client_subscribed(symbol, exclude_client):
     )
 
 
+async def _initial_quote(symbol):
+    exchange, token = symbol.split("|", 1)
+    try:
+        quote = await asyncio.wait_for(
+            asyncio.to_thread(api.get_quotes, exchange=exchange, token=token), timeout=10
+        )
+        if not isinstance(quote, dict) or quote.get("stat") != "Ok":
+            logging.warning("Initial market-data quote unavailable for %s", symbol)
+            return None
+        price = float(quote.get("lp"))
+        if not math.isfinite(price) or price <= 0:
+            raise ValueError("Invalid initial quote price")
+        snapshot = {**quote, "e": exchange, "tk": token, "quoteAt": 0}
+        with quote_data_lock:
+            return quote_snapshots.setdefault(symbol, snapshot)
+    except (TypeError, ValueError, requests.RequestException, asyncio.TimeoutError) as error:
+        logging.warning("Initial market-data quote failed for %s (%s)", symbol, type(error).__name__)
+        return None
+
+
 async def _release_client_subscriptions(websocket):
     symbols = client_subscriptions.pop(websocket, set())
     if not stream_health["authenticated"]:
@@ -618,6 +647,14 @@ async def handle_websocket_message(websocket, message):
                 api.unsubscribe(instrument=[symbol], feed_type=2)
                 subscribed_symbols.discard(symbol)
                 _health_update(subscriptionCount=len(subscribed_symbols))
+    if action == "subscribe":
+        for symbol in set(symbols):
+            with quote_data_lock:
+                snapshot = quote_snapshots.get(symbol)
+            if snapshot is None and stream_health["authenticated"]:
+                snapshot = await _initial_quote(symbol)
+            if snapshot is not None:
+                await websocket.send(json.dumps(snapshot))
 
 
 async def websocket_server(websocket):
@@ -689,6 +726,8 @@ async def _serve_authenticated_stream(port):
     connected_clients.clear()
     client_subscriptions.clear()
     subscribed_symbols.clear()
+    with quote_data_lock:
+        quote_snapshots.clear()
     _health_update(subscriptionCount=0, lastSubscriptionAckAt=None)
 
     server = None
