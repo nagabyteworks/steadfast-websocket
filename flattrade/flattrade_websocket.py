@@ -466,11 +466,24 @@ async def _push_risk_progress(rule):
 
 
 def _risk_progress_message():
-    return {"type": "risk_progress", "rules": [
-        {"tsym": rule["tsym"], "rev": rule["rev"], "slPrice": rule["slPrice"]}
-        for rule in risk_monitor.rules.values()
-        if rule["mode"] == "trailing_sl" and rule["slPrice"] is not None
-    ]}
+    rules = []
+    for rule in risk_monitor.rules.values():
+        if rule["mode"] == "trailing_sl" and rule["slPrice"] is not None:
+            rules.append({"tsym": rule["tsym"], "rev": rule["rev"], "slPrice": rule["slPrice"]})
+        elif rule["mode"] == "target_trail":
+            rules.append({
+                "tsym": rule["tsym"], "rev": rule["rev"],
+                "slPrice": rule["slPrice"], "targetPrice": rule.get("targetPrice"),
+            })
+    payload = {"type": "risk_progress", "rules": rules}
+    lots = [{
+        "lotId": rule["tsym"], "rev": rule["rev"],
+        "slPrice": rule["slPrice"], "targetPrice": rule.get("targetPrice"),
+    } for rule in lot_monitor.rules.values()
+        if rule["slPrice"] is not None or rule.get("targetPrice") is not None]
+    if lots:
+        payload["lots"] = lots
+    return payload
 
 
 async def _broadcast_message(payload):
