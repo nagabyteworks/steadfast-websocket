@@ -518,6 +518,7 @@ async def _sync_symbol_rules():
 async def _sync_lot_rules():
     data = await _risk_request("GET", "/lots")
     lot_monitor.sync(data.get("lots", []))
+    await _broadcast_message(json.dumps(_risk_progress_message()))
 
 
 async def _risk_sync_loop():
