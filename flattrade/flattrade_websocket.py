@@ -49,6 +49,7 @@ subscribed_symbols = set()
 risk_monitor = RiskMonitor()
 # Per-lot stop-loss/target rules, shaped like symbol rules and keyed by lot id.
 lot_monitor = RiskMonitor()
+virtual_levels_revision = None
 risk_instruments = set()
 risk_sync_requested = None
 last_tick_at = None
@@ -516,9 +517,16 @@ async def _sync_symbol_rules():
 
 
 async def _sync_lot_rules():
+    global virtual_levels_revision
     data = await _risk_request("GET", "/lots")
     lot_monitor.sync(data.get("lots", []))
     await _broadcast_message(json.dumps(_risk_progress_message()))
+    revision = data.get("virtualLevelsRevision")
+    if not isinstance(revision, str):
+        logging.warning("Virtual level sync revision unavailable; UI changes may be delayed")
+    elif revision != virtual_levels_revision:
+        virtual_levels_revision = revision
+        await _broadcast_message(json.dumps({"type": "virtual_levels_changed"}))
 
 
 async def _risk_sync_loop():
@@ -677,6 +685,7 @@ async def websocket_server(websocket):
     try:
         await websocket.send(json.dumps({"type": "stream_health", "status": get_stream_health()}))
         await websocket.send(json.dumps(_risk_progress_message()))
+        await websocket.send(json.dumps({"type": "virtual_levels_changed"}))
         async for message in websocket:
             await handle_websocket_message(websocket, message)
     except websockets.exceptions.ConnectionClosed:

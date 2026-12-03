@@ -9,6 +9,41 @@ from flattrade import flattrade_websocket as stream
 
 
 class FlattradeLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_virtual_level_changes_notify_ui_only_when_revision_changes(self):
+        request = AsyncMock(side_effect=[
+            {"lots": [], "virtualLevelsRevision": "first"},
+            {"lots": [], "virtualLevelsRevision": "first"},
+            {"lots": [], "virtualLevelsRevision": "second"},
+        ])
+        broadcast = AsyncMock()
+        with patch.object(stream, "_risk_request", request), \
+             patch.object(stream, "_broadcast_message", broadcast), \
+             patch.object(stream, "lot_monitor", stream.RiskMonitor()), \
+             patch.object(stream, "virtual_levels_revision", None, create=True):
+            await stream._sync_lot_rules()
+            await stream._sync_lot_rules()
+            await stream._sync_lot_rules()
+        messages = [json.loads(call.args[0]) for call in broadcast.await_args_list]
+        self.assertEqual(sum(message["type"] == "virtual_levels_changed" for message in messages), 2)
+
+    async def test_new_client_is_asked_to_reload_virtual_levels(self):
+        class Client:
+            send = AsyncMock()
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                raise StopAsyncIteration
+
+        client = Client()
+        with patch.object(stream, "connected_clients", set()), \
+             patch.object(stream, "client_subscriptions", {}), \
+             patch.object(stream, "stream_health", {"authenticated": False}):
+            await stream.websocket_server(client)
+        messages = [json.loads(call.args[0]) for call in client.send.await_args_list]
+        self.assertIn({"type": "virtual_levels_changed"}, messages)
+
     async def test_authenticated_reconnect_requests_immediate_api_reconciliation(self):
         request = AsyncMock(return_value={"accepted": True})
         with patch.object(stream, "_risk_request", request):
@@ -60,8 +95,29 @@ class FlattradeLifecycleTests(unittest.IsolatedAsyncioTestCase):
             "ltp": 89.5, "quoteAt": 1700000000500,
         })
 
+    async def test_group_target_crossing_is_sent_to_the_api_without_browser_clients(self):
+        monitor = stream.RiskMonitor()
+        monitor.sync([{
+            "tsym": "@target:lot-1", "instrument": "NFO|123", "side": "long", "entry": 100.0,
+            "mode": "static", "slPrice": None, "slPoints": None, "targetPrice": 120.0,
+            "trailPoints": None, "rev": "target-rev",
+        }])
+        request = AsyncMock(return_value={"handled": True, "trailing": "advanced"})
+        with patch.object(stream, "lot_monitor", monitor), \
+             patch.object(stream, "risk_monitor", stream.RiskMonitor()), \
+             patch.object(stream, "connected_clients", set()), \
+             patch.object(stream, "_risk_request", request), \
+             patch.object(stream.time, "time", return_value=1700000000.5):
+            stream._process_risk_quote({"tk": "123", "lp": "145"})
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+        request.assert_awaited_once_with("POST", "/lots/trigger", json={
+            "lotId": "@target:lot-1", "rev": "target-rev", "reason": "Target",
+            "ltp": 145.0, "quoteAt": 1700000000500,
+        })
+
     async def test_user_change_wakes_the_sync_loop_before_its_poll_interval(self):
-        lot_request = AsyncMock(return_value={"lots": []})
+        lot_request = AsyncMock(return_value={"lots": [], "virtualLevelsRevision": "empty"})
         rule_request = AsyncMock(return_value={"rules": []})
 
         async def fake_request(method, path, **kwargs):
